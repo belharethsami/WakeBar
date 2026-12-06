@@ -42,11 +42,16 @@ account to run only these two commands without another prompt:
 /usr/bin/pmset -a disablesleep 0
 ```
 
-WakeBar verifies the kernel's `SleepDisabled` state after every change. While
-active, a user-level watchdog checks a 15-second heartbeat and restores normal
-sleep if WakeBar stops responding for 90 seconds. Normal sleep is also restored
-when the session ends, WakeBar quits, or battery charge reaches 5 percent while
-unplugged. Closed-Lid Mode works above 5 percent on battery, including when
+If another tool has already disabled system sleep, WakeBar starts the session
+and shows that another tool controls closed-lid protection. Ending the session leaves the
+other tool's setting in place. If the tool releases the setting during the
+session, WakeBar detects the change while running and enables its own override.
+
+WakeBar verifies the kernel's `SleepDisabled` state after every change. It
+releases its own override when the session ends, the app quits, or battery
+charge reaches 5 percent while unplugged. A user-level watchdog checks a
+15-second heartbeat and releases WakeBar's override if the app stops
+responding for 90 seconds. Closed-Lid Mode works above 5 percent on battery, including when
 Low Power Mode is enabled.
 
 When display sleep is allowed, WakeBar reads the root power-domain clamshell

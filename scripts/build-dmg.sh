@@ -5,7 +5,8 @@ set -euo pipefail
 project_dir="${0:A:h:h}"
 dist_dir="$project_dir/dist"
 app_bundle="$dist_dir/WakeBar.app"
-dmg_path="$dist_dir/WakeBar-0.2.2.dmg"
+version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$project_dir/Resources/Info.plist")
+dmg_path="$dist_dir/WakeBar-$version.dmg"
 
 "$project_dir/scripts/build-app.sh" >/dev/null
 

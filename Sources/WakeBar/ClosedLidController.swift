@@ -11,7 +11,6 @@ enum ClosedLidControllerError: LocalizedError {
     case authorizationNotInstalled
     case watchdogUnavailable(String)
     case stateUnavailable
-    case externallyManaged
     case batteryTooLow(Int)
     case commandFailed(String)
     case verificationFailed
@@ -24,8 +23,6 @@ enum ClosedLidControllerError: LocalizedError {
             "The closed-lid safety watchdog could not start: \(detail)"
         case .stateUnavailable:
             "WakeBar could not verify the current macOS sleep-disabled state."
-        case .externallyManaged:
-            "System sleep is already disabled by another tool. WakeBar will not take ownership of it."
         case .batteryTooLow(let percentage):
             "Closed-lid mode requires more than \(percentage)% battery when unplugged."
         case .commandFailed(let detail):
@@ -45,6 +42,7 @@ final class ClosedLidController: ObservableObject {
     @Published private(set) var helperInstalled = false
     @Published private(set) var watchdogInstalled = false
     @Published private(set) var systemState: SleepDisabledState = .unknown
+    @Published private var usingExternalOverride = false
     @Published private(set) var isActive = false
     @Published private(set) var batteryStatus = BatteryStatus(
         percentage: nil,
@@ -82,9 +80,9 @@ final class ClosedLidController: ObservableObject {
         isRequested = defaults.bool(forKey: Self.requestedKey)
 
         refresh()
-
-        if ownsSystemOverride {
-            endSession()
+        if fileManager.fileExists(atPath: ownershipMarker.path) {
+            // Ask the existing launchd job to check the previous owner immediately.
+            _ = FixedCommandRunner.run(executablePath: "/bin/launchctl", arguments: ["kickstart", watchdogService])
         }
     }
 
@@ -96,6 +94,11 @@ final class ClosedLidController: ObservableObject {
 
     var statusText: String {
         if isActive {
+            if usingExternalOverride {
+                return systemState == .disabled
+                    ? "Waiting for the previous WakeBar session to finish"
+                    : "Another tool is keeping this Mac awake with the lid closed"
+            }
             return "Closed-lid protection active"
         }
 
@@ -176,9 +179,10 @@ final class ClosedLidController: ObservableObject {
             return
         }
 
-        if ownsSystemOverride {
-            endSession()
-            guard !ownsSystemOverride else { return }
+        if ownsSystemOverride { endSession() }
+        guard !fileManager.fileExists(atPath: ownershipMarker.path) else {
+            lastError = "Wait for the current closed-lid override to end before removing support."
+            return
         }
 
         do {
@@ -205,19 +209,43 @@ final class ClosedLidController: ObservableObject {
         guard helperInstalled else {
             throw ClosedLidControllerError.authorizationNotInstalled
         }
-        if ClosedLidSupport.shouldStopForLowBattery(batteryStatus) {
-            throw ClosedLidControllerError.batteryTooLow(Self.batteryFloor)
+        try checkSessionBattery()
+        // Have the watchdog ready when an external tool releases the override.
+        do {
+            try installWatchdog()
+        } catch {
+            throw ClosedLidControllerError.watchdogUnavailable(error.localizedDescription)
         }
-        guard systemState != .unknown else {
+        refreshSystemState()
+        try synchronizeOverride()
+        isActive = true
+        beginSafetyMonitor()
+        beginClamshellMonitor()
+    }
+
+    private func synchronizeOverride() throws {
+        switch ClosedLidOverrideAction(state: systemState, ownedByWakeBar: ownsSystemOverride) {
+        case .unavailable:
             throw ClosedLidControllerError.stateUnavailable
-        }
-        guard systemState != .enabled else {
-            throw ClosedLidControllerError.externallyManaged
+        case .observeExternal:
+            usingExternalOverride = true
+            return
+        case .maintainOwned:
+            usingExternalOverride = false
+            return
+        case .enable:
+            // An exiting WakeBar or its watchdog can still be finishing cleanup.
+            if fileManager.fileExists(atPath: ownershipMarker.path) && !ownsSystemOverride {
+                usingExternalOverride = true
+                return
+            }
         }
 
         do {
-            try installWatchdog()
             try createOwnershipFiles()
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            usingExternalOverride = true
+            return
         } catch {
             removeOwnershipFiles()
             throw ClosedLidControllerError.watchdogUnavailable(error.localizedDescription)
@@ -235,15 +263,14 @@ final class ClosedLidController: ObservableObject {
 
         refreshSystemState()
         guard systemState == .enabled else {
-            _ = runDisableCommand()
-            removeOwnershipFiles()
+            if runDisableCommand().terminationStatus == 0 {
+                removeOwnershipFiles()
+            }
             throw ClosedLidControllerError.verificationFailed
         }
 
-        isActive = true
+        usingExternalOverride = false
         beginHeartbeat()
-        beginSafetyMonitor()
-        beginClamshellMonitor()
     }
 
     func endSession() {
@@ -254,6 +281,7 @@ final class ClosedLidController: ObservableObject {
         clamshellTask?.cancel()
         clamshellTask = nil
         clamshellTransitions.reset()
+        usingExternalOverride = false
         isLidClosed = false
 
         guard ownsSystemOverride else {
@@ -265,7 +293,7 @@ final class ClosedLidController: ObservableObject {
         let result = runDisableCommand()
         refreshSystemState()
 
-        guard result.terminationStatus == 0, systemState != .enabled else {
+        guard result.terminationStatus == 0, systemState == .disabled else {
             lastError = ClosedLidControllerError.commandFailed(
                 result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             ).localizedDescription
@@ -301,21 +329,28 @@ final class ClosedLidController: ObservableObject {
     }
 
     private var ownsSystemOverride: Bool {
-        fileManager.fileExists(atPath: ownershipMarker.path)
+        let owner = try? String(contentsOf: ownershipMarker, encoding: .utf8)
+        return owner == ownershipRecord
     }
 
+    private let ownershipRecord = "pid=\(ProcessInfo.processInfo.processIdentifier)\nlaunch=\(UUID().uuidString)\n"
+
     private func refreshSystemState() {
-        let result = FixedCommandRunner.run(
-            executablePath: "/usr/sbin/ioreg",
-            arguments: ["-r", "-c", "IOPMrootDomain", "-d", "1"]
-        )
-
-        guard result.terminationStatus == 0 else {
-            systemState = .unknown
-            return
+        let state: SleepDisabledState
+        switch readPowerFlag("SleepDisabled") {
+        case true: state = .enabled
+        case false: state = .disabled
+        case nil: state = .unknown
         }
+        if state != systemState {
+            systemState = state
+        }
+    }
 
-        systemState = ClosedLidSupport.parseSleepDisabledState(from: result.output)
+    private func checkSessionBattery() throws {
+        if ClosedLidSupport.shouldStopForLowBattery(batteryStatus) {
+            throw ClosedLidControllerError.batteryTooLow(Self.batteryFloor)
+        }
     }
 
     private func refreshBatteryStatus() {
@@ -345,8 +380,9 @@ final class ClosedLidController: ObservableObject {
             ofItemAtPath: supportDirectory.path
         )
 
-        let owner = "pid=\(ProcessInfo.processInfo.processIdentifier)\n"
-        try Data(owner.utf8).write(to: ownershipMarker, options: .atomic)
+        if !ownsSystemOverride {
+            try Data(ownershipRecord.utf8).write(to: ownershipMarker, options: .withoutOverwriting)
+        }
         try writeHeartbeat()
     }
 
@@ -358,14 +394,16 @@ final class ClosedLidController: ObservableObject {
     }
 
     private func removeOwnershipFiles() {
-        try? fileManager.removeItem(at: ownershipMarker)
+        guard ownsSystemOverride else { return }
         try? fileManager.removeItem(at: heartbeat)
+        try? fileManager.removeItem(at: ownershipMarker)
     }
 
     private func beginHeartbeat() {
         heartbeatTask?.cancel()
         heartbeatTask = Task { @MainActor [weak self] in
             while let self, self.isActive, !Task.isCancelled {
+                guard self.ownsSystemOverride else { return }
                 try? self.writeHeartbeat()
 
                 do {
@@ -406,7 +444,18 @@ final class ClosedLidController: ObservableObject {
 
         clamshellTask = Task { @MainActor [weak self] in
             while let self, self.isActive, !Task.isCancelled {
-                if let isClosed = self.readClamshellState() {
+                self.refreshSystemState()
+                if self.systemState == .disabled {
+                    self.refreshBatteryStatus()
+                    do {
+                        try self.checkSessionBattery()
+                        try self.synchronizeOverride()
+                    } catch {
+                        self.triggerSafetyStop(error.localizedDescription)
+                        return
+                    }
+                }
+                if let isClosed = self.readPowerFlag("AppleClamshellState") {
                     self.isLidClosed = isClosed
 
                     if self.clamshellTransitions.consume(isClosed: isClosed) {
@@ -423,11 +472,11 @@ final class ClosedLidController: ObservableObject {
         }
     }
 
-    private func readClamshellState() -> Bool? {
+    private func readPowerFlag(_ key: String) -> Bool? {
         guard powerRootDomain != 0,
               let property = IORegistryEntryCreateCFProperty(
                   powerRootDomain,
-                  "AppleClamshellState" as CFString,
+                  key as CFString,
                   kCFAllocatorDefault,
                   0
               )
@@ -470,6 +519,10 @@ final class ClosedLidController: ObservableObject {
         return nil
     }
 
+    private var watchdogService: String {
+        "gui/\(getuid())/\(ClosedLidSupport.launchAgentLabel)"
+    }
+
     private func installWatchdog() throws {
         guard let sourceURL = bundledWatchdogURL() else {
             throw ClosedLidControllerError.watchdogUnavailable(
@@ -485,6 +538,13 @@ final class ClosedLidController: ObservableObject {
             at: launchAgentURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+
+        if fileManager.contentsEqual(atPath: sourceURL.path, andPath: installedWatchdog.path),
+           fileManager.fileExists(atPath: launchAgentURL.path),
+           FixedCommandRunner.run(executablePath: "/bin/launchctl", arguments: ["print", watchdogService]).terminationStatus == 0 {
+            watchdogInstalled = true
+            return
+        }
 
         let temporaryWatchdog = supportDirectory.appendingPathComponent(
             ".WakeBarGuard.\(UUID().uuidString)"
@@ -514,10 +574,9 @@ final class ClosedLidController: ObservableObject {
         )
         try launchAgentData.write(to: launchAgentURL, options: .atomic)
 
-        let serviceTarget = "gui/\(getuid())/\(ClosedLidSupport.launchAgentLabel)"
         _ = FixedCommandRunner.run(
             executablePath: "/bin/launchctl",
-            arguments: ["bootout", serviceTarget]
+            arguments: ["bootout", watchdogService]
         )
         let bootstrap = FixedCommandRunner.run(
             executablePath: "/bin/launchctl",
@@ -534,10 +593,9 @@ final class ClosedLidController: ObservableObject {
     }
 
     private func removeWatchdog() {
-        let serviceTarget = "gui/\(getuid())/\(ClosedLidSupport.launchAgentLabel)"
         _ = FixedCommandRunner.run(
             executablePath: "/bin/launchctl",
-            arguments: ["bootout", serviceTarget]
+            arguments: ["bootout", watchdogService]
         )
 
         try? fileManager.removeItem(at: launchAgentURL)

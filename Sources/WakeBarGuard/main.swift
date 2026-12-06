@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import WakeBarCore
 
@@ -23,15 +24,23 @@ let homeDirectory = fileManager.homeDirectoryForCurrentUser
 let ownershipMarker = ClosedLidSupport.ownershipMarkerURL(homeDirectory: homeDirectory)
 let heartbeat = ClosedLidSupport.heartbeatURL(homeDirectory: homeDirectory)
 
-guard fileManager.fileExists(atPath: ownershipMarker.path) else {
+guard let record = try? String(contentsOf: ownershipMarker, encoding: .utf8) else {
     exit(0)
 }
 
 let heartbeatDate = try? heartbeat.resourceValues(forKeys: [.contentModificationDateKey])
     .contentModificationDate
-let heartbeatAge = heartbeatDate.map { Date().timeIntervalSince($0) } ?? .infinity
+// A crash between creating the marker and the first heartbeat still expires.
+let markerDate = try? ownershipMarker.resourceValues(forKeys: [.contentModificationDateKey])
+    .contentModificationDate
+let lastUpdate = heartbeatDate ?? markerDate
+let heartbeatAge = lastUpdate.map { Date().timeIntervalSince($0) } ?? .infinity
 
-guard heartbeatAge >= ClosedLidSupport.watchdogStaleInterval else {
+let ownerExited = ClosedLidSupport.ownerPID(in: record).map { pid in
+    kill(pid, 0) == -1 && errno == ESRCH
+} ?? false
+
+guard ownerExited || heartbeatAge >= ClosedLidSupport.watchdogStaleInterval else {
     exit(0)
 }
 
@@ -44,5 +53,5 @@ guard status == 0 else {
     exit(status)
 }
 
-try? fileManager.removeItem(at: ownershipMarker)
 try? fileManager.removeItem(at: heartbeat)
+try? fileManager.removeItem(at: ownershipMarker)

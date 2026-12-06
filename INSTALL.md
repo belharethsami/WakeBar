@@ -35,7 +35,7 @@ launch it from there. The local build is ad-hoc signed for development; managed
 Macs may still require IT approval.
 
 To create the drag-to-Applications disk image locally, run `make dmg`. The
-result is written to `dist/WakeBar-0.2.3.dmg`.
+result is written to `dist/WakeBar-0.2.4.dmg`.
 
 ## Optional closed-lid support
 
@@ -48,7 +48,7 @@ need a session to continue after closing the laptop lid:
 3. Enable **Keep running when the lid closes** before starting a session.
 
 Closed-Lid Mode changes a system-wide sleep setting while active. WakeBar's
-watchdog restores normal sleep if the app stops responding, and WakeBar stops
+watchdog releases WakeBar’s own override if the app stops responding, and WakeBar stops
 the mode at 5 percent battery while unplugged. Closed-Lid Mode works above
 5 percent on battery, including with Low Power Mode enabled. Never put a
 closed, awake Mac in a bag.

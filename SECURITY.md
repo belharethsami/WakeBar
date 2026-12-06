@@ -19,10 +19,10 @@ the temporary file before an atomic install with root ownership and mode `0440`.
 No arbitrary arguments, shell, script, or app binary receives root permission.
 
 The unprivileged `WakeBarGuard` launch agent can only invoke the exact disable
-command granted above. It restores normal sleep if an ownership marker remains
-but WakeBar's heartbeat is stale for at least 90 seconds. WakeBar also restores
-sleep during normal session shutdown and on its next launch after an unclean
-exit.
+command granted above. It releases WakeBar's override if the recorded process
+has exited or its heartbeat is stale for at least 90 seconds. A new launch
+asks the watchdog to check any existing ownership record. While another tool
+holds the override, WakeBar creates no ownership record for that setting.
 
 Please report vulnerabilities privately to the repository owner before opening
 a public issue. Include the WakeBar version, macOS version, reproduction steps,

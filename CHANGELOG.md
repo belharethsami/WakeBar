@@ -2,6 +2,11 @@
 
 All notable changes to WakeBar will be documented here.
 
+## 0.2.4 — 2026-12-06
+
+- Allow closed-lid sessions while another tool controls the system sleep setting.
+- Keep the external setting on session exit and acquire an override if that tool releases it during a session.
+
 ## 0.2.3 — 2026-11-16
 
 - Allow closed-lid sessions above 5 percent battery, including in Low Power Mode.

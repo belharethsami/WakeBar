@@ -213,6 +213,23 @@ expect(
     "A missing battery percentage should retain the existing behavior"
 )
 
+expect(ClosedLidSupport.ownerPID(in: "pid=42\n") == 42, "Recover legacy ownership records")
+expect(ClosedLidSupport.ownerPID(in: "pid=42\nlaunch=abc\n") == 42, "Recover current ownership records")
+for invalid in ["", "pid=-1", "pid=0", "pid=missing", "other=42"] {
+    expect(ClosedLidSupport.ownerPID(in: invalid) == nil, "Ignore invalid owner PID")
+}
+
+for owned in [false, true] {
+    expect(ClosedLidOverrideAction(state: .disabled, ownedByWakeBar: owned) == .enable,
+           "An active session must acquire or restore a released override")
+    expect(ClosedLidOverrideAction(state: .unknown, ownedByWakeBar: owned) == .unavailable,
+           "An unreadable switch never authorizes a write")
+}
+expect(ClosedLidOverrideAction(state: .enabled, ownedByWakeBar: false) == .observeExternal,
+       "A preexisting override permits a session without transferring ownership")
+expect(ClosedLidOverrideAction(state: .enabled, ownedByWakeBar: true) == .maintainOwned,
+       "Only the owning WakeBar session can restore normal sleep at the end")
+
 let testHome = URL(fileURLWithPath: "/Users/tester", isDirectory: true)
 expect(
     ClosedLidSupport.ownershipMarkerURL(homeDirectory: testHome).path

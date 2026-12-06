@@ -142,6 +142,7 @@ struct WakeBarMenu: View {
         .frame(width: 350)
         .onAppear {
             launchAtLogin.refresh()
+            session.closedLid.refresh()
         }
     }
 

@@ -6,6 +6,19 @@ public enum SleepDisabledState: Equatable, Sendable {
     case unknown
 }
 
+/// The kernel exposes a shared switch. Only WakeBar's own marker authorizes cleanup.
+public enum ClosedLidOverrideAction: Equatable {
+    case observeExternal, maintainOwned, enable, unavailable
+
+    public init(state: SleepDisabledState, ownedByWakeBar: Bool) {
+        switch state {
+        case .enabled: self = ownedByWakeBar ? .maintainOwned : .observeExternal
+        case .disabled: self = .enable
+        case .unknown: self = .unavailable
+        }
+    }
+}
+
 public struct BatteryStatus: Equatable, Sendable {
     public let percentage: Int?
     public let isOnACPower: Bool
@@ -112,6 +125,13 @@ public enum ClosedLidSupport {
         }
 
         return BatteryStatus(percentage: percentage, isOnACPower: isOnACPower)
+    }
+
+    public static func ownerPID(in record: String) -> Int32? {
+        guard let line = record.split(separator: "\n").first,
+              line.hasPrefix("pid="),
+              let pid = Int32(line.dropFirst(4)), pid > 0 else { return nil }
+        return pid
     }
 
     public static func supportDirectory(homeDirectory: URL) -> URL {

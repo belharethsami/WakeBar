@@ -23,6 +23,7 @@ trap cleanup EXIT
 "$project_dir/scripts/build-app.sh" >/dev/null
 
 "$executable" \
+    -wakebar.closedLid.requested NO \
     --start-for 4 \
     --keep-display-awake \
     --quit-after-session \
